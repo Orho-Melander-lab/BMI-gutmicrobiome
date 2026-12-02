@@ -1,11 +1,3 @@
-#!/ludc/Tools/Software/R/4.2.2/bin/Rscript
-
-cat('~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n')
-cat('~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n')
-cat(paste0('Sim started on ', Sys.time(), '\n'))
-
-
-### nice reference for transforming compositional data before applying penalized regression: https://upcommons.upc.edu/bitstream/handle/2117/340287/lqaa029.pdf?sequence=1
 set.seed(1)
 
 library(rio)
@@ -16,191 +8,157 @@ library(tidyverse)
 library(ggplot2)
 library(readxl)
 library(here)
+library(vegan)
 
-
-### nice reference for transforming compositional data before applying penalized regression: https://upcommons.upc.edu/bitstream/handle/2117/340287/lqaa029.pdf?sequence=1
 data <- readxl::read_xlsx(here::here("data_nds_filt_CLRtrans_9993_updated250208.xlsx"))
 
 
 data <- data %>% 
   mutate(male = sex == 1)
 
+data <- data %>%
+  mutate(physical_activity_f = factor(physical_activity)) %>%
+  relocate(physical_activity_f, .after = physical_activity)
+
+
+#factor smoking
+data <- data %>%
+  mutate(smoking_f = factor(smoking)) %>%
+  relocate(smoking_f, .after = smoking)
+
 
 rownames(data) <- data$Data_sample_code
 BMI <- data$BMI
 
 
-## Get the MGSs
+## get the MGSs
 # identify species columns
 start <- which(colnames(data) == 'shannon_nds') + 1
 species_cols <- colnames(data)[start:(ncol(data)-1)]
 
 # species matrix
 tax <- data[, species_cols]
+Y <- as.matrix(tax)
 
 # covariates
 covariates <- data.frame(
   age = data$age,
-  male = data$male
+  male = data$male,
+  physical_activity_f = data$physical_activity_f,
+  smoking_f = data$smoking_f,
+  country_birth = data$country_birth,
+  cohort = data$Cohort,
+  metformin = data$metformin,
+  diab_diag = data$diab_diag,
+  fiber = data$Fiber
 )
 
 # phenotype
 pheno <- data$BMI
 
-
-var.fun.species <- function(pheno, species_vec, covariates) {
-  
-  data <- data.frame(
-    pheno = pheno,
-    species = species_vec,
-    covariates
-  )
-  
-  cv_folds <- createFolds(seq_len(nrow(data)), k = 10)
-  
-  r2_full_vec <- numeric(length(cv_folds))
-  r2_null_vec <- numeric(length(cv_folds))
-  r2_diff_vec <- numeric(length(cv_folds))
-  
-  for (j in seq_along(cv_folds)) {
-    
-    idx <- cv_folds[[j]]
-    
-    train <- data[-idx, ]
-    test  <- data[idx, ]
-    
-    fit_full <- glm(species ~ pheno + age + male, data = train)
-    fit_null <- glm(species ~ age + male, data = train)
-    
-    pred_full <- predict(fit_full, test)
-    pred_null <- predict(fit_null, test)
-    
-    r2_full <- cor(pred_full, test$species)^2
-    r2_null <- cor(pred_null, test$species)^2
-    
-    r2_full_vec[j] <- r2_full
-    r2_null_vec[j] <- r2_null
-    r2_diff_vec[j] <- r2_full - r2_null
-  }
-  
-  return(c(
-    r2_full = mean(r2_full_vec),
-    r2_null = mean(r2_null_vec),
-    r2_diff = mean(r2_diff_vec)
-  ))
-}
-
-var_exp_est <- data.frame(
-  r2_full = numeric(length(species_cols)),
-  r2_null = numeric(length(species_cols)),
-  r2_diff = numeric(length(species_cols)),
-  species = species_cols
+X <- data.frame(
+  BMI = pheno,
+  age = covariates$age,
+  male = covariates$male,
+  physical_activity_f = covariates$physical_activity_f,
+  smoking_f = covariates$smoking_f,
+  country_birth = covariates$country_birth,
+  cohort = covariates$cohort,
+  metformin = covariates$metformin,
+  diab_diag = covariates$diab_diag,
+  fiber = covariates$fiber
 )
 
-for (i in seq_along(species_cols)) {
+rownames(Y) <- data$Data_sample_code
+
+rownames(X) <- data$Data_sample_code
+
+#identical(rownames(Y), rownames(X))
+
+#participants with missing values --> omit
+complete_idx <- complete.cases(X) & complete.cases(Y)
+
+sum(complete_idx)
+
+X_complete <- X[complete_idx, ]
+Y_complete <- Y[complete_idx, ]
+
+
+rda_bmi <- rda(Y_complete ~ BMI + Condition(age + male + physical_activity_f + smoking_f + country_birth + cohort + metformin + diab_diag + fiber), data = X_complete)
+
+# significance test, BMI effect only
+#anova_res <- anova(rda_bmi, by = "term", permutations = 999) #0.001 *** BMI was associated with gut microbial composition (permutation test, p = 0.001), explaining a small but statistically robust fraction of variance (adjusted R² = 0.46%)
+
+
+##### bootstrapping
+rda_boot_fun <- function(Y_complete, X_complete, idx) {
   
-  sp <- species_cols[i]
+  Yb <- Y_complete[idx, , drop = FALSE]
+  Xb <- X_complete[idx, , drop = FALSE]
   
-  res <- var.fun.species(
-    pheno,
-    tax[[sp]],
-    covariates
-  )
+  model <- rda(Yb ~ BMI + Condition(age + male + physical_activity_f + smoking_f + country_birth + cohort + metformin + diab_diag + fiber), data = Xb)
   
-  var_exp_est[i, "r2_full"] <- res["r2_full"]
-  var_exp_est[i, "r2_null"] <- res["r2_null"]
-  var_exp_est[i, "r2_diff"] <- res["r2_diff"]
+  RsquareAdj(model)$adj.r.squared
 }
 
 
-bootstrap_var_exp <- function(pheno, tax, covariates, species_cols,
-                              n_boot = 500,
-                              save_every = 50,
-                              file_prefix = "bootstrap_results") {
+n_boot <- 500
+n <- nrow(Y_complete)
+
+boot_r2 <- numeric(n_boot)
+
+# ensure directory exists
+if (!dir.exists("results")) dir.create("results")
+
+for (b in seq_len(n_boot)) {
   
-  n <- length(pheno)
-  n_species <- length(species_cols)
+  idx <- sample.int(n, replace = TRUE)
   
-  res_boot <- data.frame(
-    boot = integer(n_boot * n_species),
-    species = character(n_boot * n_species),
-    r2_diff = numeric(n_boot * n_species),
-    stringsAsFactors = FALSE
-  )
+  boot_r2[b] <- rda_boot_fun(Y_complete, X_complete, idx)
   
-  row_id <- 1
+  # progress print
+  if (b %% 10 == 0) print(paste("Bootstrap", b))
   
-  for (b in seq_len(n_boot)) {
+  # save every 50 iterations
+  if (b %% 50 == 0) {
     
-    boot_ix <- sample.int(n, replace = TRUE)
+    current <- data.frame(
+      iteration = seq_len(b),
+      adj_r2 = boot_r2[1:b]
+    )
     
-    pheno_b <- pheno[boot_ix]
-    tax_b <- tax[boot_ix, , drop = FALSE]
-    cov_b <- covariates[boot_ix, , drop = FALSE]
+    file_name <- paste0("rda_bootstrap_up_to_", b, ".csv")
     
-    for (i in seq_along(species_cols)) {
-      
-      sp <- species_cols[i]
-      
-      res <- var.fun.species(
-        pheno_b,
-        tax_b[[sp]],
-        cov_b
-      )
-      
-      res_boot[row_id, "boot"] <- b
-      res_boot[row_id, "species"] <- sp
-      res_boot[row_id, "r2_diff"] <- res["r2_diff"]
-      
-      row_id <- row_id + 1
-    }
+    write.csv(
+      current,
+      file.path("results","results_rda", file_name),
+      row.names = FALSE
+    )
     
-    print(paste("Finished bootstrap", b))
-    
-    # SAVE CHECKPOINT
-    if (b %% save_every == 0) {
-      
-      # keep only filled rows
-      current_res <- res_boot[1:(row_id - 1), ]
-      
-      file_name <- paste0(file_prefix, "_up_to_boot_", b, ".csv")
-      
-      write.csv(current_res, 
-                file.path("results","results_raclr", file_name), 
-                row.names = FALSE)
-      
-      print(paste("Saved checkpoint:", file_name))
-    }
+    print(paste("Saved checkpoint at", b))
   }
-  
-  return(res_boot[1:(row_id - 1), ])
 }
 
 
-res_boot_df <- bootstrap_var_exp(
-  pheno = pheno,
-  tax = tax,
-  covariates = covariates,
-  species_cols = species_cols,
-  n_boot = 500,          
-  save_every = 50,      # save after every 3 bootstraps
-  file_prefix = "bootstrap_results"
-) 
-
-boot_ci <- res_boot_df %>%
-  dplyr::group_by(species) %>%
+boot_stats <- res_boot_df %>%
   dplyr::summarise(
-    lower_CI = quantile(r2_diff, 0.025), 
-    upper_CI = quantile(r2_diff, 0.975),
-    mean_boot = mean(r2_diff),
-    .groups = "drop"
+    mean_boot = mean(adj_r2, na.rm = TRUE),
+    stdev = sd(adj_r2, na.rm = TRUE)
   )
 
-var_exp_all <- merge(var_exp_est, boot_ci, by = "species")
+critical_value <- qnorm(0.975)  # two-sided 95% CI
 
-export(var_exp_all, file = here::here("results/results_raclr/VE_by_BMI_in_each_speciesRACLR_with_CI.xlsx"))
+rda_summary_df <- data.frame(
+  term = "BMI",
+  adj_r2 = RsquareAdj(rda_bmi)$adj.r.squared
+) %>%
+  dplyr::mutate(
+    mean_r2_boot = boot_stats$mean_boot,
+    ci_low = adj_r2 - critical_value * boot_stats$stdev,
+    ci_high = adj_r2 + critical_value * boot_stats$stdev
+  ) %>%
+  dplyr::select(term, adj_r2, mean_r2_boot, ci_low, ci_high)
+
+export(rda_summary_df, file = here::here("results/results_rda/VE_by_BMI_in_all_species_RDA_with_CI.xlsx"))
 
 
-cat(paste0('Sim finished on ', Sys.time(), '\n'))
-cat('~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n')
-cat('~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n')

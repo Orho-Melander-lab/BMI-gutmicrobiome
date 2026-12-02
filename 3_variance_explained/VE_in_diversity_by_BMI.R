@@ -1,5 +1,4 @@
 #Mariam Miari
-#250604
 # variance explained by BMI in diversity metrics
 
 rm(list = ls())
@@ -14,7 +13,7 @@ library(vegan)
 library(openxlsx) # for exporting results
 
 set.seed(1)
-load("../data/processed/MGS2.0/data_ds_nontrans_EUR_240320.RData")
+load(here::here("data/processed/MGS2.0/data_ds_nontrans_EUR_240320.RData"))
 data_ds_eur <- data_ds_eur[complete.cases(data_ds_eur$UNRELATED_1_DEGREE),]
 
 mgs_st <- which(colnames(data_ds_eur) == "shannon_ds") +1
@@ -28,6 +27,16 @@ colnames(inverse_simpson_values)[1] <- "Data_sample_code"
 merged_df <- merge(inverse_simpson_values, data_ds_eur, by = "Data_sample_code")
 merged_df$sex <- ifelse(merged_df$sex == 1, 0, 1)
 
+merged_df <- merged_df %>%
+  mutate(physical_activity_f = factor(physical_activity)) %>%
+  relocate(physical_activity_f, .after = physical_activity)
+
+#factor smoking
+merged_df <- merged_df %>%
+  mutate(smoking_f = factor(smoking)) %>%
+  relocate(smoking_f, .after = smoking)
+
+
 # calculate richness
 richness_ds <- as.data.frame(rowSums(mgs_nontrans > 0))
 colnames(richness_ds)[1] <- "richness_ds"
@@ -36,7 +45,9 @@ rownames(richness_ds) <- merged_df$Data_sample_code
 merged_df <- merge(richness_ds, merged_df, by.x = "row.names", by.y = "Data_sample_code")
 
 # get variables
-tax <- merged_df[,c("richness_ds", "shannon_ds", "inverse_simpson_values", "age", "sex")]
+tax <- merged_df[,c("richness_ds", "shannon_ds", "inverse_simpson_values", "age", "sex", "country_birth",
+                    "Cohort", "physical_activity_f", "smoking_f", "metformin",
+                    "diab_diag", "Fiber")]
 rownames(tax) <- merged_df$Data_sample_code
 tax$inverse_simpson_values <- as.numeric(tax$inverse_simpson_values)
 
@@ -47,6 +58,7 @@ pheno <- merged_df$BMI  # bmi is now the predictor
 var.fun <- function(pheno, tax, metric) {
   
   data <- data.frame(pheno = pheno, tax)
+  data <- data[complete.cases(data), ]
   
   # rename the selected diversity metric dynamically
   colnames(data)[which(colnames(data) == metric)] <- "diversity_metric"
@@ -60,10 +72,12 @@ var.fun <- function(pheno, tax, metric) {
     test <- data[cv_fold, ]    # 1 fold for testing
     
     # full model (with BMI as predictor)
-    fit_full <- glm(diversity_metric ~ pheno + age + sex, data = train, family = gaussian())
+    fit_full <- glm(diversity_metric ~ pheno + age + sex + country_birth + Cohort + physical_activity_f + 
+                      smoking_f + metformin + diab_diag + Fiber, data = train, family = gaussian())
     
     # null model (without BMI)
-    fit_null <- glm(diversity_metric ~ age + sex, data = train, family = gaussian())
+    fit_null <- glm(diversity_metric ~ age + sex + country_birth + Cohort + physical_activity_f + 
+                      smoking_f + metformin + diab_diag + Fiber, data = train, family = gaussian())
     
     # prediction on test set only
     pred_full_test <- predict(fit_full, test, type = "response")
@@ -146,5 +160,7 @@ var_exp_all <- var_exp_all %>%
 print(var_exp_all)
 
 # export results
-write.xlsx(var_exp_all, file = "results/VE_by_BMI_with_CI.xlsx")
+write.xlsx(var_exp_all, file = here::here("results_alpha/VE_by_BMI_with_CI.xlsx"))
+
+
 
